@@ -191,17 +191,6 @@ static bool sipa_nic_rm_res_reinit(struct sipa_nic *nic)
 	return ret;
 }
 
-static void sipa_nic_alarm_start(struct sipa_nic_cons_res *res)
-{
-	ktime_t now, add;
-
-	now = ktime_get_boottime();
-	add = ktime_set(SIPA_NIC_RM_INACTIVE_TIMER / MSEC_PER_SEC,
-			(SIPA_NIC_RM_INACTIVE_TIMER % MSEC_PER_SEC)
-			* NSEC_PER_SEC);
-	alarm_start(&res->delay_timer, ktime_add(now, add));
-}
-
 static void sipa_nic_rm_notify_cb(void *user_data, enum sipa_rm_event event,
 				  unsigned long data)
 {
@@ -242,53 +231,34 @@ static int sipa_nic_deregister_rm(struct sipa_nic *nic, enum sipa_nic_id nic_id)
 	return sipa_rm_deregister(s_sipa_nic_statics[nic_id].cons, &r_param);
 }
 
-static void sipa_nic_alarm_to_release(struct alarm *alarm,
-							 ktime_t time)
+static void sipa_nic_delay_release(struct timer_list *timer)
 {
-	struct sipa_nic_cons_res *res = container_of(alarm,
-						     struct sipa_nic_cons_res,
-						     delay_timer);
-	ktime_t now, add;
+	struct sipa_nic_cons_res *res =
+		container_of(timer, struct sipa_nic_cons_res, delay_timer);
 	unsigned long flags;
-	bool release_flag = false;
-
-	now = ktime_get_boottime();
-	add = ktime_set(SIPA_NIC_RM_INACTIVE_TIMER / MSEC_PER_SEC,
-			(SIPA_NIC_RM_INACTIVE_TIMER % MSEC_PER_SEC) *
-			NSEC_PER_SEC);
 
 	pr_debug("timer expired for resource %d!\n",
 		 res->cons);
 
 	spin_lock_irqsave(&res->lock, flags);
-	/* need check resource not used any more */
-	if (res->reschedule_work || !res->chk_func(res->chk_priv)) {
+	if (res->reschedule_work || !res->chk_func(res->chk_priv) ||
+	    res->resource_requested) {
 		pr_debug("setting delayed work\n");
 		res->reschedule_work = false;
-		alarm_forward(&res->delay_timer, now, add);
+		mod_timer(&res->delay_timer, jiffies + res->release_delay);
 		spin_unlock_irqrestore(&res->lock, flags);
-		alarm_restart(alarm);
-		return;
-	} else if (res->resource_requested) {
-		pr_debug("not calling release\n");
-		alarm_forward(&res->delay_timer, now, add);
-		spin_unlock_irqrestore(&res->lock, flags);
-		alarm_restart(alarm);
 		return;
 	}
 
 	pr_debug("calling release_resource on resource %d!\n",
 		 res->cons);
-	release_flag = true;
 	res->need_request = true;
 	res->release_in_progress = false;
 	res->request_in_progress = false;
 
 	spin_unlock_irqrestore(&res->lock, flags);
 
-	if (release_flag)
-		sipa_rm_release_resource(res->cons);
-
+	sipa_rm_release_resource(res->cons);
 }
 
 static int sipa_nic_rm_init(struct sipa_nic_cons_res *res,
@@ -305,7 +275,7 @@ static int sipa_nic_rm_init(struct sipa_nic_cons_res *res,
 	res->chk_func = (sipa_check_send_completed)
 		sipa_skb_sender_check_send_complete;
 	res->chk_priv = sender;
-	res->jiffies = msecs_to_jiffies(msecs);
+	res->release_delay = msecs_to_jiffies(msecs);
 	res->resource_requested = false;
 	res->reschedule_work = false;
 	res->release_in_progress = false;
@@ -313,8 +283,8 @@ static int sipa_nic_rm_init(struct sipa_nic_cons_res *res,
 	res->request_in_progress = false;
 	res->rm_flow_ctrl = 0;
 
-	alarm_init(&res->delay_timer, ALARM_BOOTTIME,
-		   sipa_nic_alarm_to_release);
+	/* Releasing the runtime idle vote does not need to wake a sleeping AP. */
+	timer_setup(&res->delay_timer, sipa_nic_delay_release, 0);
 
 	return 0;
 }
@@ -371,7 +341,7 @@ static void sipa_nic_rm_res_release(struct sipa_nic *nic)
 
 	res->release_in_progress = true;
 	res->reschedule_work = false;
-	sipa_nic_alarm_start(res);
+	mod_timer(&res->delay_timer, jiffies + res->release_delay);
 
 	spin_unlock_irqrestore(&res->lock, flags);
 }
