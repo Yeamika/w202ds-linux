@@ -16,3 +16,8 @@ fragments = [
 description = "Desktop foundation plus the diagnostic/debug settings of the former Server configuration."
 extends = ["desktop"]
 fragments = ["debug.config"]
+
+[profiles.desktop_perf]
+description = "Desktop kernel with perf sampling and a distinct module release."
+extends = ["desktop"]
+fragments = ["perf.config"]
