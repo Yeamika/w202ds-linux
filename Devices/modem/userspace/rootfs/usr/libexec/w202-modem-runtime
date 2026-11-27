@@ -283,10 +283,10 @@ case "$operation" in
         done
         test "$sim_ready" = 1 || fail 'SIM did not become READY (PIN/absent/busy needs attention).'
         radio=$(at 'AT+CFUN?')
-        if printf '%s\n' "$radio" | tr -d '\r' | grep -qx '+CFUN: 0'; then
+        if printf '%s\n' "$radio" | tr -d '\r' | grep -Eqx '\+CFUN: *[04]'; then
             at --radio-on
         else
-            printf '%s\n' "$radio" | tr -d '\r' | grep -qx '+CFUN: 1' || fail 'Unsupported radio state.'
+            printf '%s\n' "$radio" | tr -d '\r' | grep -Eqx '\+CFUN: *1' || fail 'Unsupported radio state.'
         fi
         deadline=$(( $(cut -d. -f1 /proc/uptime) + 120 ))
         attached=0

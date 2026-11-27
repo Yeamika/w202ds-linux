@@ -447,6 +447,40 @@ iface_modem_signal_init (MMIfaceModemSignalInterface *iface)
     iface->load_values_finish = load_signal_values_finish;
 }
 
+static gboolean
+radio_power_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
+{
+    return mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error) != NULL;
+}
+
+static void
+modem_power_down (MMIfaceModem        *self,
+                  GAsyncReadyCallback callback,
+                  gpointer            user_data)
+{
+    /* Disable RF while keeping the SIPC control channel and SIM available. */
+    mm_base_modem_at_command (MM_BASE_MODEM (self),
+                              "+CFUN=4",
+                              5,
+                              FALSE,
+                              callback,
+                              user_data);
+}
+
+static void
+modem_power_up (MMIfaceModem        *self,
+                GAsyncReadyCallback callback,
+                gpointer            user_data)
+{
+    /* Report the result; the parent enables RF without waiting for the reply. */
+    mm_base_modem_at_command (MM_BASE_MODEM (self),
+                              "+CFUN=1",
+                              5,
+                              FALSE,
+                              callback,
+                              user_data);
+}
+
 static void
 iface_modem_init (MMIfaceModemInterface *iface)
 {
@@ -461,6 +495,10 @@ iface_modem_init (MMIfaceModemInterface *iface)
     iface->create_bearer = create_bearer;
     iface->create_bearer_finish = create_bearer_finish;
     iface->create_bearer_list = create_bearer_list;
+    iface->modem_power_down = modem_power_down;
+    iface->modem_power_down_finish = radio_power_finish;
+    iface->modem_power_up = modem_power_up;
+    iface->modem_power_up_finish = radio_power_finish;
     /* SIPC is packet transport: no UART flow control or DTR reset. */
     iface->setup_flow_control = NULL;
     iface->setup_flow_control_finish = NULL;

@@ -14,7 +14,6 @@
 #ifndef _SIPA_PRIV_H_
 #define _SIPA_PRIV_H_
 
-#include <linux/alarmtimer.h>
 #include <linux/skbuff.h>
 #include <linux/sipa.h>
 #include <linux/interrupt.h>
@@ -22,6 +21,7 @@
 #include <linux/regmap.h>
 #include <linux/kfifo.h>
 #include <linux/spinlock.h>
+#include <linux/timer.h>
 
 #define SIPA_DEF_OFFSET	64
 
@@ -343,15 +343,14 @@ struct sipa_nic_cons_res {
 	sipa_check_send_completed chk_func;
 	struct sipa_skb_sender *chk_priv;
 	spinlock_t lock;	/*spinlock for nic_cons_res lock handling*/
-	struct delayed_work work;
 	bool resource_requested;
 	bool reschedule_work;
 	bool release_in_progress;
 	bool need_request;
 	bool request_in_progress;
 	bool rm_flow_ctrl;
-	unsigned long jiffies;
-	struct alarm delay_timer;
+	unsigned long release_delay;
+	struct timer_list delay_timer;
 };
 
 struct sipa_nic {

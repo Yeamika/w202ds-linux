@@ -5,11 +5,13 @@
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_gpio.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 
@@ -24,6 +26,8 @@ struct w202_hall {
 	struct input_dev *input;
 	struct mutex report_lock;
 	atomic64_t irq_count;
+	int irq;
+	bool wake_armed;
 };
 
 static int w202_hall_report(struct w202_hall *hall)
@@ -96,6 +100,52 @@ static void w202_hall_disable_supply(void *data)
 	regulator_disable(data);
 }
 
+static void w202_hall_disable_wakeup(void *data)
+{
+	device_init_wakeup(data, false);
+}
+
+static int w202_hall_suspend(struct device *dev)
+{
+	struct w202_hall *hall = dev_get_drvdata(dev);
+	int ret;
+
+	if (!device_may_wakeup(dev))
+		return 0;
+
+	/* Active low: only opening the cover should wake a sleeping system. */
+	ret = irq_set_irq_type(hall->irq, IRQ_TYPE_EDGE_RISING);
+	if (ret)
+		return ret;
+
+	ret = enable_irq_wake(hall->irq);
+	if (ret) {
+		irq_set_irq_type(hall->irq, IRQ_TYPE_EDGE_BOTH);
+		return ret;
+	}
+	hall->wake_armed = true;
+	return 0;
+}
+
+static int w202_hall_resume(struct device *dev)
+{
+	struct w202_hall *hall = dev_get_drvdata(dev);
+	int ret = 0;
+
+	if (hall->wake_armed) {
+		disable_irq_wake(hall->irq);
+		hall->wake_armed = false;
+		ret = irq_set_irq_type(hall->irq, IRQ_TYPE_EDGE_BOTH);
+	}
+	/* Resample the level even if the interrupt was only seen by firmware. */
+	if (w202_hall_report(hall))
+		dev_err(dev, "Hall GPIO read after resume failed\n");
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(w202_hall_pm_ops, w202_hall_suspend,
+			      w202_hall_resume);
+
 static int w202_hall_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -154,6 +204,7 @@ static int w202_hall_probe(struct platform_device *pdev)
 	irq = gpiod_to_irq(hall->line);
 	if (irq < 0)
 		return dev_err_probe(dev, irq, "Hall IRQ unavailable\n");
+	hall->irq = irq;
 	if (switch_code >= 0) {
 		hall->input = devm_input_allocate_device(dev);
 		if (!hall->input)
@@ -174,6 +225,14 @@ static int w202_hall_probe(struct platform_device *pdev)
 	result = w202_hall_report(hall);
 	if (result)
 		return dev_err_probe(dev, result, "Initial Hall GPIO read failed\n");
+	if (of_property_read_bool(dev->of_node, "wakeup-source")) {
+		result = device_init_wakeup(dev, true);
+		if (result)
+			return dev_err_probe(dev, result, "Cannot enable Hall wakeup\n");
+		result = devm_add_action_or_reset(dev, w202_hall_disable_wakeup, dev);
+		if (result)
+			return result;
+	}
 	dev_info(dev, "GPIO148 both-edge Hall; low=active, EV_SW code=%d\n", switch_code);
 	return 0;
 }
@@ -190,6 +249,7 @@ static struct platform_driver w202_hall_driver = {
 		.name = "w202ds-hall",
 		.of_match_table = w202_hall_of_match,
 		.dev_groups = w202_hall_groups,
+		.pm = pm_sleep_ptr(&w202_hall_pm_ops),
 	},
 };
 module_platform_driver(w202_hall_driver);
