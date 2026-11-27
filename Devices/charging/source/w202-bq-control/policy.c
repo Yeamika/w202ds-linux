@@ -1,6 +1,127 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Main-only charging limits, protection and requested operating mode. */
+#include <linux/jiffies.h>
 #include "charger.h"
+
+#define CHARGE_FAULT_MASK	0x30
+#define CHARGE_FAULT_INPUT	0x10
+#define CHARGE_FAULT_TIMER	0x30
+#define CHARGE_FAULT_HARD	0xc8 /* Watchdog, boost and battery OVP. */
+#define REPLUG_SETTLE_MS	1500
+#define VBUS_OFF_UV		800000
+#define VBUS_ON_UV		4000000
+
+enum replug_sample {
+	REPLUG_UNKNOWN,
+	REPLUG_OFF,
+	REPLUG_ON,
+};
+
+static enum replug_sample replug_sample_locked(struct w202_bq *bq)
+{
+	int cable, present, online, uv, status, input;
+
+	if (!bq->extcon)
+		return REPLUG_UNKNOWN;
+	cable = extcon_get_state(bq->extcon, EXTCON_USB);
+	if (cable < 0 ||
+	    w202_bq_supply_property("w202-usb-c", POWER_SUPPLY_PROP_PRESENT, &present) ||
+	    w202_bq_supply_property("w202-usb-c", POWER_SUPPLY_PROP_ONLINE, &online) ||
+	    w202_bq_supply_property("w202-usb-c", POWER_SUPPLY_PROP_VOLTAGE_NOW, &uv))
+		return REPLUG_UNKNOWN;
+	status = i2c_smbus_read_byte_data(bq->client, 8);
+	input = i2c_smbus_read_byte_data(bq->client, 10);
+	if (status < 0 || input < 0)
+		return REPLUG_UNKNOWN;
+	/* The GPIO extcon follows VBUS, which also drops during PD hard reset.
+	 * Require the independent PMIC CC detector to report detach as well.
+	 */
+	if (!cable && !present && !online && uv >= 0 && uv < VBUS_OFF_UV &&
+	    !(status & BIT(2)) && !(input & BIT(7)))
+		return REPLUG_OFF;
+	if (cable && present && online && uv >= VBUS_ON_UV &&
+	    uv <= bq->max_input_uv * 11 / 10 && (status & BIT(2)) &&
+	    (input & BIT(7)) && !bq->pps_inhibited)
+		return REPLUG_ON;
+	return REPLUG_UNKNOWN;
+}
+
+static bool replug_ready_locked(struct w202_bq *bq)
+{
+	enum replug_sample sample = replug_sample_locked(bq);
+	unsigned long now = jiffies;
+	bool settled = !time_before(now, bq->replug_since + msecs_to_jiffies(REPLUG_SETTLE_MS));
+
+	switch (bq->replug) {
+	case W202_REPLUG_WAIT_OFF:
+		if (sample == REPLUG_OFF) {
+			bq->replug = W202_REPLUG_OFF_SETTLING;
+			bq->replug_since = now;
+		}
+		break;
+	case W202_REPLUG_OFF_SETTLING:
+		if (sample != REPLUG_OFF) {
+			bq->replug = W202_REPLUG_WAIT_OFF;
+		} else if (settled) {
+			bq->replug = W202_REPLUG_OFF_CONFIRMED;
+			dev_info(&bq->client->dev, "Charge timer: unplug confirmed; waiting for stable input\n");
+		}
+		break;
+	case W202_REPLUG_OFF_CONFIRMED:
+		if (sample == REPLUG_ON) {
+			bq->replug = W202_REPLUG_ON_SETTLING;
+			bq->replug_since = now;
+		}
+		break;
+	case W202_REPLUG_ON_SETTLING:
+		if (sample != REPLUG_ON)
+			bq->replug = W202_REPLUG_OFF_CONFIRMED;
+		else if (settled)
+			return true;
+		break;
+	}
+	return false;
+}
+
+static bool timer_fault(int fault)
+{
+	return fault >= 0 && (fault & CHARGE_FAULT_MASK) == CHARGE_FAULT_TIMER;
+}
+
+static bool other_fault(int fault)
+{
+	return fault > 0 && fault != CHARGE_FAULT_TIMER && fault != CHARGE_FAULT_INPUT;
+}
+
+static void record_fault_locked(struct w202_bq *bq, int history, int fault)
+{
+	enum w202_charge_latch prev = bq->fault_latched;
+	int observed = (history < 0 ? 0 : history) | (fault < 0 ? 0 : fault);
+
+	bq->fault_history |= observed;
+	if (fault >= 0)
+		bq->fault = fault;
+	if (prev == W202_CHARGE_MANUAL || (observed & CHARGE_FAULT_HARD) ||
+	    (prev == W202_CHARGE_TIMER && (other_fault(history) || other_fault(fault)))) {
+		bq->fault_latched = W202_CHARGE_MANUAL;
+	} else if (prev == W202_CHARGE_CLEAR && (timer_fault(history) || timer_fault(fault))) {
+		/* Use the two individual reads; OR-ing the charge-fault field can
+		 * turn an input fault and a thermal shutdown into a false timeout.
+		 */
+		if (!bq->timer_retry_used &&
+		    (history == 0 || history == CHARGE_FAULT_TIMER) &&
+		    (fault == 0 || fault == CHARGE_FAULT_TIMER))
+			bq->fault_latched = W202_CHARGE_TIMER;
+		else
+			bq->fault_latched = W202_CHARGE_MANUAL;
+	}
+	if (prev == bq->fault_latched)
+		return;
+	bq->replug = W202_REPLUG_WAIT_OFF;
+	dev_warn(&bq->client->dev, "Charge fault latched (history=%d live=%d): %s\n",
+		 history, fault, bq->fault_latched == W202_CHARGE_TIMER ?
+		 "retry once after unplug/replug" : "manual stop/start required");
+}
 
 static int input_limit_locked(struct w202_bq *bq)
 {
@@ -32,17 +153,23 @@ static int input_limit_locked(struct w202_bq *bq)
 	return source_ret ? source_ret : available < 100000 ? -ENODEV : 0;
 }
 
-int w202_bq_charge_locked(struct w202_bq *bq)
+int w202_bq_charge_locked(struct w202_bq *bq, bool worker)
 {
 	int status, input, config, timer, path, old_fault, fault, ret, max_uv, max_ua;
 	int current_config, voltage_config, term_config, input_config, source_uv, input_uv;
 	int charge_current;
 	int health = POWER_SUPPLY_HEALTH_UNKNOWN;
+	bool retry = false;
 
-	if (bq->slave || bq->suspended || bq->otg_active || bq->otg_saved_valid)
+	if (bq->slave || bq->shutting_down || bq->suspended || bq->otg_active || bq->otg_saved_valid)
 		return w202_bq_stop_locked(bq);
 	if (bq->device_id != 0x14 || bq->vendor_id != 5)
 		goto inhibit;
+	/* Observe the disconnected interval before the normal input gate. A
+	 * setter or queued notifier alone cannot advance the automatic retry.
+	 */
+	if (worker && !bq->stop_requested && bq->fault_latched == W202_CHARGE_TIMER)
+		retry = replug_ready_locked(bq);
 	ret = input_limit_locked(bq);
 	if (ret)
 		goto inhibit;
@@ -59,6 +186,8 @@ int w202_bq_charge_locked(struct w202_bq *bq)
 		health = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
 		goto inhibit;
 	}
+	if (retry && (source_uv < VBUS_ON_UV || input_uv < VBUS_ON_UV))
+		goto inhibit;
 	ret = w202_bq_battery_property(POWER_SUPPLY_PROP_TEMP, &bq->temperature);
 	if (!ret)
 		ret = w202_bq_battery_property(POWER_SUPPLY_PROP_VOLTAGE_NOW, &bq->voltage);
@@ -108,24 +237,22 @@ int w202_bq_charge_locked(struct w202_bq *bq)
 	 */
 	if ((input_config & BIT(7)) || (config & BIT(5)) || (path & BIT(5)) || (timer & 0x30))
 		goto inhibit;
-	/* Only the policy worker reads REG09. Save latched evidence before the
-	 * second read obtains the current fault; UI reads use this cache.
+	/* Only charging and OTG policy read REG09. The first read takes the
+	 * latched history, the second samples the current fault.
 	 */
 	old_fault = i2c_smbus_read_byte_data(bq->client, 9);
-	fault = i2c_smbus_read_byte_data(bq->client, 9);
+	fault = old_fault < 0 ? old_fault : i2c_smbus_read_byte_data(bq->client, 9);
+	record_fault_locked(bq, old_fault, fault);
 	if (old_fault < 0 || fault < 0)
 		goto inhibit;
-	bq->fault_history |= old_fault | fault;
-	bq->fault = fault;
-	/* Latch watchdog, boost, battery OVP and safety-timer faults. A new
-	 * explicit stop/start is required, never an automatic enable loop.
+	/* History of input loss alone need not veto future retries, but this
+	 * pass must have two clean reads. Never bypass a manual-only latch.
 	 */
-	if (((old_fault | fault) & 0xc8) ||
-	    ((old_fault & 0x30) == 0x30) || ((fault & 0x30) == 0x30))
-		bq->fault_latched = true;
-	if (bq->fault_latched || fault) {
+	retry = retry && bq->fault_latched == W202_CHARGE_TIMER && !old_fault && !fault;
+	if ((bq->fault_latched && !retry) || fault) {
 		health = (fault & BIT(3)) ? POWER_SUPPLY_HEALTH_OVERVOLTAGE :
-			(fault & 0x30) == 0x30 ? POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE :
+			timer_fault(fault) || bq->fault_latched == W202_CHARGE_TIMER ?
+			POWER_SUPPLY_HEALTH_SAFETY_TIMER_EXPIRE :
 			POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 		goto inhibit;
 	}
@@ -140,7 +267,7 @@ int w202_bq_charge_locked(struct w202_bq *bq)
 	if (current_config < 0 || term_config < 0 || voltage_config < 0)
 		goto inhibit;
 	/* Reprogram a changed/reset profile only while charging is off. */
-	if ((current_config & 0x3f) != charge_current / 60000 ||
+	if (retry || (current_config & 0x3f) != charge_current / 60000 ||
 	    (term_config & 0x0f) != TERM_CURRENT_UA / 60000 - 1 ||
 	    (voltage_config & 0xf8) != ((CHARGE_VOLTAGE_UV - 3856000) / 32000) << 3 ||
 	    (timer & 0x8e) != 0x8c) {
@@ -155,8 +282,28 @@ int w202_bq_charge_locked(struct w202_bq *bq)
 		ret = w202_bq_update_locked(bq, 4, 0xf8, ((CHARGE_VOLTAGE_UV - 3856000) / 32000) << 3);
 	if (!ret)
 		ret = w202_bq_update_locked(bq, 5, 0x8e, 0x8c);
-	if (!ret)
+	if (!ret && retry && replug_sample_locked(bq) != REPLUG_ON) {
+		bq->replug = W202_REPLUG_OFF_CONFIRMED;
+		goto inhibit;
+	}
+	if (!ret && retry) {
+		/* Consume the attempt before enabling. A failed verification
+		 * cannot tell us whether the write already took effect.
+		 */
+		bq->timer_retry_used = true;
+		bq->replug = W202_REPLUG_WAIT_OFF;
+	}
+	if (!ret) {
 		ret = w202_bq_update_locked(bq, 1, CHARGE_ENABLE | WATCHDOG_STROBE, CHARGE_ENABLE);
+		if (retry && ret) {
+			bq->fault_latched = W202_CHARGE_MANUAL;
+			dev_warn(&bq->client->dev, "Charge timer: retry not confirmed (%d); manual stop/start required\n",
+				 ret);
+		} else if (retry) {
+			bq->fault_latched = W202_CHARGE_CLEAR;
+			dev_info(&bq->client->dev, "Charge timer: charging enabled once after replug\n");
+		}
+	}
 	if (!ret) {
 		bq->health = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
@@ -174,10 +321,14 @@ int w202_bq_set_stopped(struct w202_bq *bq, bool stopped)
 	if (!stopped && (bq->slave || bq->device_id != 0x14 || bq->vendor_id != 5))
 		return -EOPNOTSUPP;
 	mutex_lock(&bq->lock);
-	if (bq->stop_requested && !stopped)
-		bq->fault_latched = false;
+	if (stopped)
+		bq->replug = W202_REPLUG_WAIT_OFF;
+	else if (bq->stop_requested) {
+		bq->fault_latched = W202_CHARGE_CLEAR;
+		bq->timer_retry_used = false;
+	}
 	bq->stop_requested = stopped;
-	ret = w202_bq_charge_locked(bq);
+	ret = w202_bq_charge_locked(bq, false);
 	mutex_unlock(&bq->lock);
 	mod_delayed_work(system_wq, &bq->stop_work, 0);
 	power_supply_changed(bq->psy);

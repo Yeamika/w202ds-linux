@@ -138,7 +138,7 @@ static int set_property(struct power_supply *psy, enum power_supply_property pro
 			return -ERANGE;
 		mutex_lock(&bq->lock);
 		bq->charge_current_ua = val->intval / 60000 * 60000;
-		ret = w202_bq_charge_locked(bq);
+		ret = w202_bq_charge_locked(bq, false);
 		mutex_unlock(&bq->lock);
 		power_supply_changed(bq->psy);
 		return ret;

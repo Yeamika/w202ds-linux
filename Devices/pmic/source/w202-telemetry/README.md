@@ -21,6 +21,8 @@ TODO：完整冷启动与跨系统交接、断电期间 OCV／POCV 校正、低�
 
 USB 对象提供实际 ADC 电压、当前合同名义电压、源预算和 online / USB 类型，`scope=System`。TCPM 控制器与充电芯片的内部电源由各自模块标记 `scope=Device`；本模块通过标准电源属性读取合同，不包含其他硬件源码。
 
+`w202-usb-c/present` 由原厂 PMIC 的 CC 检测器提供。仅在确认是受电连接或脱离状态时返回 1 或 0；检测器停用、状态切换以及本机对外供电时没有有效值。充电计时器恢复用它与 ADC 和 GPIO 状态交叉比对；外电可用性仍由 `online` 报告。
+
 厂商 `DEBUG_CABLE`（状态 8）是独立的 5 V 受电路径。Linux TCPM 的调试附件接入会发布 sink/device 角色，但不建立充电合同。因此仅在检测器启用、两个硬件 VBUS 指示均有效、TCPM 已将 PHY 标记为当前 sink 时，`w202-usb-c` 才按附件在线报告 5 V 和保守 500 mA；当前连接的新鲜 DCP/CDP 结果可提供 1.5 A。附件位不代表 Rp 电流或 PD/PPS；普通连接继续严格遵守 TCPM 的合同预算。
 
 `usb_type` 通过 DT 的 `usb-phy` 获取当前连接已完成的 BC1.2 分类，区分 SDP、CDP 和 DCP。硬件寄存器可能保留旧 DONE/type，遥测会丢弃这些历史位；缺 PHY、未完成或拔线时使用未知分类。重新检测和 DP/DM 所有权归 USB PHY，遥测只读结果。实时 PD/PPS 来源优先，普通 TCPM Type-C 回退不会覆盖已完成的 BC1.2 分类。寄存器定义来自 W205DS-ESIM Android 13 / Linux 5.4.276 的 `include/linux/power/sprd-bc1p2.h` 和 `drivers/usb/phy/sprd-bc1p2.c`。`PD_PPS` 表示源能力，实际 PPS 激活须结合 TCPM `online=2`；源预算也不是实测电流。

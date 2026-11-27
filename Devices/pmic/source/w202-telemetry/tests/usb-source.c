@@ -65,6 +65,13 @@ int main(void)
 	/* Accessory power requires an attached sink, two VBUS indications
 	 * and an enabled detector. Never grant 3 A from debug-cable bits.
 	 */
+	assert(w202_usb_sink_present(1, 0x82) == 1);
+	assert(w202_usb_sink_present(1, 8) == 1);
+	assert(w202_usb_sink_present(1, 0) == 0);
+	assert(w202_usb_sink_present(1, 3) == 0);
+	assert(w202_usb_sink_present(0, 0) < 0);
+	assert(w202_usb_sink_present(1, 1) < 0); /* Toggling, not unplugged. */
+	assert(w202_usb_sink_present(1, 5) < 0); /* Sourcing, not unplugged. */
 	for (state = 0; state < 32; ++state) {
 		for (rp = 0; rp < 4; ++rp) {
 			unsigned int status = state | (rp << 6);

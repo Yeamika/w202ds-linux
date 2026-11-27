@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/power_supply.h>
 #include <linux/workqueue.h>
+#include "charge-recovery.h"
 
 #define CHARGE_ENABLE BIT(4)
 #define OTG_ENABLE BIT(5)
@@ -43,7 +44,12 @@ struct w202_bq {
 	bool auto_pps, pps_blocked, pps_exit_pending;
 	bool fast_charge_disabled;
 	bool pps_inhibited; /* Under lock: temporary gate, never the user request. */
-	bool stop_requested, slave, shutting_down, suspended, thermal_blocked, fault_latched;
+	bool stop_requested, slave, shutting_down, suspended, thermal_blocked;
+	/* Protected by the charger lock, independent of the PPS retry budget. */
+	enum w202_charge_latch fault_latched;
+	enum w202_replug_state replug;
+	unsigned long replug_since;
+	bool timer_retry_used;
 	bool otg_active, otg_saved_valid;
 	u8 otg_saved[5];
 	struct regulator_dev *vbus;
@@ -65,7 +71,7 @@ static inline int w202_bq_ovp_bits(const struct w202_bq *bq)
 	return (bq->max_input_uv <= 5000000 ? 1 :
 		bq->max_input_uv <= 9000000 ? 2 : 3) << 6;
 }
-int w202_bq_charge_locked(struct w202_bq *bq);
+int w202_bq_charge_locked(struct w202_bq *bq, bool worker);
 int w202_bq_set_stopped(struct w202_bq *bq, bool stopped);
 int w202_bq_refresh_pps(struct w202_bq *bq);
 int w202_bq_leave_pps(struct w202_bq *bq);

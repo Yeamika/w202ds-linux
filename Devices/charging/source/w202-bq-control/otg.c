@@ -185,7 +185,7 @@ void w202_bq_otg_monitor(struct w202_bq *bq)
 	bq->fault = fault;
 	if (ret || config < 0 || !(config & OTG_ENABLE) || (config & CHARGE_ENABLE) ||
 	    w202_bq_otg_fault(old_fault, fault)) {
-		bq->fault_latched = true;
+		bq->fault_latched = W202_CHARGE_MANUAL;
 		bq->health = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
 		ret = w202_bq_otg_exit_locked(bq, slave_charger);
 		failed = true;

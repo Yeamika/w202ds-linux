@@ -338,6 +338,19 @@ static int w202_usb_get_property(struct power_supply *psy,
 	unsigned int debug_current = 0;
 	int ret;
 
+	if (property == POWER_SUPPLY_PROP_PRESENT) {
+		/* This is CC attachment, not ONLINE (usable external power). */
+		if (!p->typec_base)
+			return -ENODATA;
+		ret = regmap_read(p->regmap, p->typec_base, &enable);
+		if (!ret)
+			ret = regmap_read(p->regmap, p->typec_base + 0x1c, &status);
+		if (ret)
+			return ret;
+		val->intval = w202_usb_sink_present(enable, status);
+		return val->intval < 0 ? -ENODATA : 0;
+	}
+
 	ret = regmap_read(p->regmap, 0x239c, &raw);
 	if (ret)
 		return ret;
@@ -475,6 +488,7 @@ static int w202_usb_get_property(struct power_supply *psy,
 
 static enum power_supply_property w202_usb_properties[] = {
 	POWER_SUPPLY_PROP_SCOPE,
+	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,

@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef W202_CHARGE_RECOVERY_H
+#define W202_CHARGE_RECOVERY_H
+
+enum w202_charge_latch {
+	W202_CHARGE_CLEAR,
+	W202_CHARGE_TIMER,
+	W202_CHARGE_MANUAL,
+};
+
+enum w202_replug_state {
+	W202_REPLUG_WAIT_OFF,
+	W202_REPLUG_OFF_SETTLING,
+	W202_REPLUG_OFF_CONFIRMED,
+	W202_REPLUG_ON_SETTLING,
+};
+
+#endif

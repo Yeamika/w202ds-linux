@@ -9,6 +9,25 @@ enum w202_usb_bc12_type {
 	W202_BC12_CDP,
 };
 
+/* Stock UMP9620 CC detector, independent of VBUS or a TCPM contract.
+ * Disabled, transient and source/accessory states are not proof of detach.
+ */
+static inline int w202_usb_sink_present(unsigned int enable, unsigned int status)
+{
+	if (!(enable & 1))
+		return -1;
+	switch (status & 0x1f) {
+	case 0: /* Detached sink. */
+	case 3: /* Detached source. */
+		return 0;
+	case 2: /* Attached sink. */
+	case 8: /* Debug cable as sink. */
+		return 1;
+	default:
+		return -1;
+	}
+}
+
 /* Discard inherited result bits. Only a PHY detection for the current
  * attachment may reintroduce a completed BC1.2 classification.
  */

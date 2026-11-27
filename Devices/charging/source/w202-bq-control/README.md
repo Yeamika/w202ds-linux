@@ -9,6 +9,7 @@ w202-bq-control/
 ├── core.c              # 绑定、插拔通知、工作队列、睡眠与卸载
 ├── registers.c         # 写寄存器、停充与回读
 ├── policy.c            # 原厂范围、温度、电压和故障保护
+├── charge-recovery.h   # 安全计时器锁存及拔插状态
 ├── power-supply.c      # 标准 Linux 电源接口
 ├── sysfs.c             # 只读诊断、兼容 stop_charge
 ├── pps.c               # 自动选择 PPS、升压、续约和回退
@@ -16,6 +17,7 @@ w202-bq-control/
 ├── otg.c               # 标准 VBUS regulator、双芯片锁和故障通知
 ├── otg-hardware.c      # 5 V 输出、从路隔离与失败回滚
 ├── tests/
+│   ├── charge-recovery.c  # 用模拟 I²C 和电源运行完整充电策略
 │   ├── pps-limits.c
 │   ├── pps-recovery.c    # 直接执行生产 PPS 客户端的故障回归
 │   └── include/linux/jiffies.h
@@ -31,6 +33,10 @@ w202-bq-control/
 不支持 PPS 时保留固定合同，配套控制器默认选择可用的 9 V 或 5 V。协商忙最多尝试五次；其他 PPS 失败退出固定档并锁住该次连接的 PPS 尝试，固定充电仍须通过 PG、ADC 与全部保护检查。断开或明确停充再开充后可重新尝试。退出失败只临时关闭电池充电，保留用户 auto 请求；退出状态单独记录，最多每 2 秒重试，确认回固定档或离线后才放行常规充电检查，不循环复位。GPIO extcon 的短暂断开事件会原子记录，避免同步协商阻塞时漏掉整次断开／重接。物理拔插与所有故障分支仍须实物验收。
 
 手动 `inhibit-charge` 优先，关闭电池充电并退出 PPS；恢复 `auto` 后重新选择 PPS。PPS 临时停充有独立门控，仍先按实时源预算收敛输入限流，不能因等待协商而保留旧电源的较大输入预算。温度／故障保护不被默认高功率策略覆盖。睡眠／卸载先停充、退出 PPS，恢复后重走检查；睡眠回归未完成。
+
+仅硬件安全计时器超时时允许一次拔插恢复，仍保持芯片的 10 小时计时器。需要 GPIO extcon、PMIC 的 CC 断开状态、低于 0.8 V 的 ADC 值和芯片 PG/VBUS_GD 都确认断开；重接后则须确认 CC 已连接、外电在线且输入有效。断开和重接各需两次相隔至少 1.5 秒的有效采样，所以非常快的拔插可能仍需手动恢复。PD 重协商不会仅凭一次 VBUS 掉电解除锁存。重新开充前须通过原有温度、电压及硬件检查，并读到两个干净的 REG09 值。
+
+第二次超时、混合故障或无法确认开充写入时，保留锁存，需明确停充再恢复。手动停充和挂起取消尚未完成的拔插观察；明确停充再选 `auto` 才重置驱动本次运行中的重试额度。诊断项 `timer_retry_pending` 和 `timer_retry_used` 不覆盖历史故障。
 
 `max_input_mv=12000` 默认准备两颗芯片 REG06=0xe6 的高压 OVP，**不是请求固定 12 V**。9.8 V 已有充电实测；约 10.1 V 以上曾输入掉线，11 V 与固定 12 V 不进入自动策略。`max_input_mv=5000` 可关闭高压及 PPS 客户端；`auto_pps=0` 仅续约手动进入的 PPS，`pps_supply=` 禁用客户端。
 
@@ -56,6 +62,8 @@ w202-bq-control/
 板级仓库根目录：`make -C Devices KDIR=/path/to/kernel-output OUT=/path/to/modules w202ds-charging-control`。输入为本工程、内核配置／符号表和 AArch64 工具链；输出为一个 `.ko`、日志和 `build.json`。依赖 PMIC telemetry，与 Type-C 控制器通过标准接口协作。USB host/device 切换另需 DWC3_DUAL_ROLE 内核及匹配的 DT graph；充电分离本身不要求重编内核。
 
 PPS 边界测试：用宿主 C 编译器构建 `tests/pps-limits.c`，输出放 `output/`。当前 73,184 次决策覆盖 3.3 V／5 V 起报源的区间交集、源上限、板级上限、步进、无效范围和最终收敛。`tests/pps-recovery.c` 直接包含生产 pps.c，模拟 TCPM 忙、输入丢失、短暂断开和协商中用户停充；检查退出限频、自动恢复、用户请求优先、锁与引用，使用 `-I tests/include` 编译。历史手动 PPS 9.8 V 两分钟实测约 8.99 W；此值不是恒定功率，电池接近充电电压时会自然降流。
+
+`tests/charge-recovery.c` 用同一包含路径构建，模拟 VBUS 掉电但 CC 仍连接、真正拔插、故障回读失败、充电启用写入后验证失败、再次超时和手动停充。自动恢复依赖同次构建的 PMIC telemetry；旧遥测不支持 CC 读数时，计时器仍保持锁存。
 
 `tests/otg-hardware.c` 直接执行生产寄存器/OTG 序列，逐一注入所有启用 I/O 失败，检查 boost-off 未确认时保持从路隔离、原 HIZ/配置恢复及用户停充请求保留。
 

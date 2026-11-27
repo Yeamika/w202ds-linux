@@ -39,7 +39,7 @@ static void stop_work(struct work_struct *work)
 	 * only after the PPS client confirms a usable contract again.
 	 */
 	bq->pps_inhibited = !!pps_ret;
-	ret = w202_bq_charge_locked(bq);
+	ret = w202_bq_charge_locked(bq, true);
 	/* The board does not yet provide a charger IRQ. Reuse this worker,
 	 * rather than requiring userspace to refresh cached AC state. Compare
 	 * PG, charging state, enable and cached policy health. Fault sampling
@@ -260,6 +260,7 @@ static int w202_bq_suspend(struct device *dev)
 		return -EBUSY;
 	}
 	bq->suspended = true;
+	bq->replug = W202_REPLUG_WAIT_OFF;
 	ret = w202_bq_stop_locked(bq);
 	mutex_unlock(&bq->lock);
 	cancel_delayed_work_sync(&bq->stop_work);
