@@ -10,6 +10,16 @@
 #define REPLUG_SETTLE_MS	1500
 #define VBUS_OFF_UV		800000
 #define VBUS_ON_UV		4000000
+/* Match the W202DS fuel gauge's DT full thresholds; give its 30 s
+ * calibration time to finish before dropping CHG_CONFIG. Start a new
+ * cycle 100 mV below the 4.4 V regulation target, after sustained droop.
+ */
+#define FULL_VOLTAGE_UV		4330000
+#define FULL_CURRENT_UA		120000
+#define FULL_DISCHARGE_UA	(-5000)
+#define RECHARGE_VOLTAGE_UV	4300000
+#define CYCLE_SETTLE_MS		60000
+#define CYCLE_MAX_GAP_MS	10000
 
 enum replug_sample {
 	REPLUG_UNKNOWN,
@@ -123,6 +133,23 @@ static void record_fault_locked(struct w202_bq *bq, int history, int fault)
 		 "retry once after unplug/replug" : "manual stop/start required");
 }
 
+static bool cycle_ready_locked(struct w202_bq *bq, bool eligible)
+{
+	unsigned long now = jiffies;
+
+	if (!eligible) {
+		bq->cycle_tracking = false;
+		return false;
+	}
+	if (!bq->cycle_tracking ||
+	    time_after(now, bq->cycle_last + msecs_to_jiffies(CYCLE_MAX_GAP_MS))) {
+		bq->cycle_since = now;
+		bq->cycle_tracking = true;
+	}
+	bq->cycle_last = now;
+	return time_after_eq(now, bq->cycle_since + msecs_to_jiffies(CYCLE_SETTLE_MS));
+}
+
 static int input_limit_locked(struct w202_bq *bq)
 {
 	int available, ret, source_ret, nominal_uv, board_limit;
@@ -157,12 +184,12 @@ int w202_bq_charge_locked(struct w202_bq *bq, bool worker)
 {
 	int status, input, config, timer, path, old_fault, fault, ret, max_uv, max_ua;
 	int current_config, voltage_config, term_config, input_config, source_uv, input_uv;
-	int charge_current;
+	int charge_current, battery_current;
 	int health = POWER_SUPPLY_HEALTH_UNKNOWN;
-	bool retry = false;
+	bool retry = false, recharge = false, profile_changed;
 
 	if (bq->slave || bq->shutting_down || bq->suspended || bq->otg_active || bq->otg_saved_valid)
-		return w202_bq_stop_locked(bq);
+		goto inhibit;
 	if (bq->device_id != 0x14 || bq->vendor_id != 5)
 		goto inhibit;
 	/* Observe the disconnected interval before the normal input gate. A
@@ -174,7 +201,7 @@ int w202_bq_charge_locked(struct w202_bq *bq, bool worker)
 	if (ret)
 		goto inhibit;
 	if (bq->stop_requested || bq->pps_inhibited)
-		return w202_bq_stop_locked(bq);
+		goto inhibit;
 	ret = w202_bq_prepare_input_locked(bq);
 	if (!ret)
 		ret = w202_bq_supply_property("w202-usb-c", POWER_SUPPLY_PROP_VOLTAGE_MAX, &source_uv);
@@ -266,11 +293,39 @@ int w202_bq_charge_locked(struct w202_bq *bq, bool worker)
 	voltage_config = i2c_smbus_read_byte_data(bq->client, 4);
 	if (current_config < 0 || term_config < 0 || voltage_config < 0)
 		goto inhibit;
-	/* Reprogram a changed/reset profile only while charging is off. */
-	if (retry || (current_config & 0x3f) != charge_current / 60000 ||
+	profile_changed = (current_config & 0x3f) != charge_current / 60000 ||
 	    (term_config & 0x0f) != TERM_CURRENT_UA / 60000 - 1 ||
 	    (voltage_config & 0xf8) != ((CHARGE_VOLTAGE_UV - 3856000) / 32000) << 3 ||
-	    (timer & 0x8e) != 0x8c) {
+	    (timer & 0x8e) != 0x8c;
+	if (bq->full_hold) {
+		if (worker)
+			recharge = cycle_ready_locked(bq, !old_fault && !fault &&
+						      bq->voltage <= RECHARGE_VOLTAGE_UV);
+		if (!recharge) {
+			ret = w202_bq_stop_locked(bq);
+			if (ret)
+				goto inhibit;
+			bq->health = POWER_SUPPLY_HEALTH_GOOD;
+			return 0;
+		}
+	} else if (worker && cycle_ready_locked(bq,
+		   !profile_changed && !old_fault && !fault && (config & CHARGE_ENABLE) &&
+		   (status & 0x18) == 0x18 && bq->voltage >= FULL_VOLTAGE_UV &&
+		   !w202_bq_battery_property(POWER_SUPPLY_PROP_CURRENT_NOW, &battery_current) &&
+		   battery_current >= FULL_DISCHARGE_UA && battery_current <= FULL_CURRENT_UA)) {
+		/* End the completed cycle, leaving external power and termination intact. */
+		ret = w202_bq_stop_locked(bq);
+		if (ret)
+			goto inhibit;
+		bq->full_hold = true;
+		bq->cycle_tracking = false;
+		bq->health = POWER_SUPPLY_HEALTH_GOOD;
+		dev_info(&bq->client->dev, "Charge complete: holding for battery recharge threshold\n");
+		return 0;
+	}
+	/* Reprogram a changed/reset profile only while charging is off. */
+	if (retry || recharge || profile_changed) {
+		bq->cycle_tracking = false;
 		ret = w202_bq_stop_locked(bq);
 		if (ret)
 			goto inhibit;
@@ -303,12 +358,20 @@ int w202_bq_charge_locked(struct w202_bq *bq, bool worker)
 			bq->fault_latched = W202_CHARGE_CLEAR;
 			dev_info(&bq->client->dev, "Charge timer: charging enabled once after replug\n");
 		}
+		if (recharge && ret) {
+			bq->fault_latched = W202_CHARGE_MANUAL;
+			dev_warn(&bq->client->dev, "Recharge: enable not confirmed (%d); manual stop/start required\n", ret);
+		} else if (recharge) {
+			bq->full_hold = false;
+			dev_info(&bq->client->dev, "Recharge: started a new guarded charge cycle\n");
+		}
 	}
 	if (!ret) {
 		bq->health = POWER_SUPPLY_HEALTH_GOOD;
 		return 0;
 	}
 inhibit:
+	bq->cycle_tracking = false;
 	bq->health = health;
 	return w202_bq_stop_locked(bq);
 }

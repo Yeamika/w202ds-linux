@@ -50,6 +50,8 @@ struct w202_bq {
 	enum w202_replug_state replug;
 	unsigned long replug_since;
 	bool timer_retry_used;
+	bool full_hold, cycle_tracking;
+	unsigned long cycle_since, cycle_last;
 	bool otg_active, otg_saved_valid;
 	u8 otg_saved[5];
 	struct regulator_dev *vbus;

@@ -2,3 +2,5 @@
 extern unsigned long jiffies;
 #define msecs_to_jiffies(ms) (ms)
 #define time_before(a, b) ((long)((a) - (b)) < 0)
+#define time_after(a, b) time_before(b, a)
+#define time_after_eq(a, b) (!time_before(a, b))

@@ -24,6 +24,7 @@ enum power_supply_property {
 	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_CURRENT_MAX, POWER_SUPPLY_PROP_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW, POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
 };
@@ -42,14 +43,16 @@ struct w202_bq {
 	int temperature, voltage, health, fault_history, fault;
 	bool slave, suspended, shutting_down, stop_requested, thermal_blocked;
 	bool otg_active, otg_saved_valid, pps_inhibited, timer_retry_used;
+	bool full_hold, cycle_tracking;
 	enum w202_charge_latch fault_latched;
 	enum w202_replug_state replug;
 	unsigned long replug_since;
+	unsigned long cycle_since, cycle_last;
 };
 unsigned long jiffies;
 static struct w202_bq bq;
 static struct i2c_client client;
-static int regs[12], cable, cc, online, vbus, nominal, temp, vbat;
+static int regs[12], cable, cc, online, vbus, nominal, temp, vbat, ibat;
 static int history, live_fault, fault_reads, fail_fault_read, enable_writes;
 static bool fail_enable_verify, pending_verify_error;
 
@@ -113,6 +116,7 @@ static int w202_bq_battery_property(enum power_supply_property prop, int *out)
 	switch (prop) {
 	case POWER_SUPPLY_PROP_TEMP: *out = temp; return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW: *out = vbat; return 0;
+	case POWER_SUPPLY_PROP_CURRENT_NOW: *out = ibat; return 0;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX: *out = 4430000; return 0;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX: *out = 3000000; return 0;
 	default: assert(0); return -EINVAL;
@@ -161,6 +165,7 @@ static void reset(void)
 	jiffies = 10000;
 	temp = 250;
 	vbat = 3800000;
+	ibat = 1500000;
 	connect_input(true);
 	poll(0, true);
 	assert(enable_writes == 1);
@@ -190,6 +195,59 @@ static void plug(void)
 	connect_input(true);
 	poll(0, true);
 	poll(2000, true);
+}
+
+static void observe_seconds(int seconds)
+{
+	for (; seconds >= 0; seconds -= 2)
+		poll(seconds ? 2000 : 0, true);
+}
+
+static void full_cycle(void)
+{
+	reset();
+	vbat = 4340000;
+	regs[8] |= 0x18;
+	observe_seconds(64);
+	assert(!bq.full_hold); /* A hardware done bit alone is insufficient. */
+	ibat = -1500;
+	observe_seconds(30);
+	poll(60000, true);
+	assert(!bq.full_hold); /* A long sampling gap starts the window again. */
+	observe_seconds(58);
+	assert(!bq.full_hold && (regs[1] & CHARGE_ENABLE));
+	observe_seconds(2);
+	expect_stopped(1);
+	assert(bq.full_hold && bq.health == POWER_SUPPLY_HEALTH_GOOD);
+	observe_seconds(120);
+	expect_stopped(1);
+	vbat = 4290000;
+	observe_seconds(40);
+	vbat = 4320000;
+	poll(2000, true);
+	vbat = 4290000;
+	observe_seconds(40);
+	expect_stopped(1);
+	for (int i = 0; i < 20; i++)
+		poll(2000, false);
+	expect_stopped(1); /* A setter cannot advance the observation window. */
+	regs[8] &= ~0x18;
+	observe_seconds(64);
+	assert(!bq.full_hold && !bq.fault_latched && enable_writes == 2);
+	assert((regs[1] & CHARGE_ENABLE) && (regs[5] & 0x8e) == 0x8c);
+
+	reset();
+	vbat = 4340000;
+	ibat = -1500;
+	regs[8] |= 0x18;
+	observe_seconds(60);
+	history = 0x30;
+	poll(2000, true);
+	expect_stopped(1);
+	assert(!bq.full_hold && bq.fault_latched == W202_CHARGE_TIMER);
+	observe_seconds(120);
+	expect_stopped(1);
+	puts("PASS: full confirmation, interrupted observations, voltage-dependent recharge and timeout priority");
 }
 
 int main(void)
@@ -300,5 +358,6 @@ int main(void)
 	expect_stopped(2);
 	assert(bq.timer_retry_used && bq.fault_latched == W202_CHARGE_MANUAL);
 	puts("PASS: manual inhibit, temperature/voltage/PPS guards and failed enable verification");
+	full_cycle();
 	return 0;
 }

@@ -107,7 +107,11 @@ static int get_property(struct power_supply *psy, enum power_supply_property pro
 		goto out;
 	}
 	state = (status >> 3) & 3;
-	val->intval = !(status & BIT(2)) || !(config & CHARGE_ENABLE) || !state ?
+	val->intval = (status & BIT(2)) && bq->full_hold &&
+		!(config & (CHARGE_ENABLE | OTG_ENABLE)) &&
+		!bq->stop_requested && bq->health == POWER_SUPPLY_HEALTH_GOOD ?
+		POWER_SUPPLY_STATUS_FULL :
+		!(status & BIT(2)) || !(config & CHARGE_ENABLE) || !state ?
 		POWER_SUPPLY_STATUS_NOT_CHARGING : state == 3 ?
 		POWER_SUPPLY_STATUS_FULL : POWER_SUPPLY_STATUS_CHARGING;
 out:

@@ -81,12 +81,12 @@ static ssize_t charging_policy_show(struct device *dev, struct device_attribute 
 	ssize_t ret;
 
 	mutex_lock(&bq->lock);
-	ret = sysfs_emit(buf, "auto=%d suspended=%d temp_decic=%d voltage_uv=%d thermal_blocked=%d fault=%02x history=%02x latched=%d health=%d input_limit_ua=%d requested_charge_ua=%d auto_pps=%d pps_blocked=%d pps_exit_pending=%d otg_active=%d otg_restore_pending=%d timer_retry_pending=%d timer_retry_used=%d\n",
+	ret = sysfs_emit(buf, "auto=%d suspended=%d temp_decic=%d voltage_uv=%d thermal_blocked=%d fault=%02x history=%02x latched=%d health=%d input_limit_ua=%d requested_charge_ua=%d auto_pps=%d pps_blocked=%d pps_exit_pending=%d otg_active=%d otg_restore_pending=%d timer_retry_pending=%d timer_retry_used=%d full_hold=%d\n",
 		!bq->stop_requested, bq->suspended, bq->temperature, bq->voltage,
 		bq->thermal_blocked, bq->fault, bq->fault_history, !!bq->fault_latched, bq->health,
 		bq->input_limit, bq->charge_current_ua, bq->auto_pps, READ_ONCE(bq->pps_blocked),
 		READ_ONCE(bq->pps_exit_pending), bq->otg_active, bq->otg_saved_valid,
-		bq->fault_latched == W202_CHARGE_TIMER, bq->timer_retry_used);
+		bq->fault_latched == W202_CHARGE_TIMER, bq->timer_retry_used, bq->full_hold);
 	mutex_unlock(&bq->lock);
 	return ret;
 }
