@@ -2,7 +2,9 @@
   "schema": 1,
   "rootfs": "output/userspace/camera/rootfs",
   "required": [
-    "usr/libexec/w202-torch-control"
+    "usr/libexec/w202-torch-control",
+    "usr/lib/modules-load.d/w202-camera.conf",
+    "etc/modprobe.d/w202-camera.conf"
   ],
   "base": "project"
 }

@@ -1,0 +1,2 @@
+obj-m := w202_camera_probe.o
+w202_camera_probe-y := w202_camera_id.o w202_camera_csi.o w202_camera_dcam.o w202_camera_video.o
