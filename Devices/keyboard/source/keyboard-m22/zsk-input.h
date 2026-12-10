@@ -6,6 +6,7 @@
 #include <linux/spinlock.h>
 #include <linux/tty.h>
 #include <linux/tty_ldisc.h>
+#include <linux/workqueue.h>
 #include "zsk-protocol.h"
 
 #define ZSK_PAD_X 1177
@@ -15,6 +16,10 @@
 struct w202_zsk_uart {
 	struct input_dev *keyboard;
 	struct input_dev *touchpad;
+	struct tty_struct *tty;
+	struct delayed_work caps_work;
+	bool caps_on;
+	unsigned int caps_tx;
 	spinlock_t lock;
 	struct zsk_parser parser;
 	DECLARE_BITMAP(keys, KEY_CNT);
@@ -29,6 +34,37 @@ static DEFINE_MUTEX(w202_zsk_uart_mutex);
 static struct w202_zsk_uart *w202_zsk_uart;
 static bool w202_zsk_board_online;
 static bool w202_zsk_attached;
+
+static void w202_zsk_send_caps(struct work_struct *work)
+{
+	struct w202_zsk_uart *uart = container_of(to_delayed_work(work),
+						  struct w202_zsk_uart, caps_work);
+	/* Factory serial2keyboard command 1 uses active-low LED polarity. */
+	u8 command[] = { 0xaa, 0x01, !READ_ONCE(uart->caps_on), 0x55 };
+	struct tty_struct *tty = uart->tty;
+
+	if (!READ_ONCE(w202_zsk_attached))
+		return;
+	if (tty_write_room(tty) >= sizeof(command) &&
+	    tty->ops->write(tty, command, sizeof(command)) == sizeof(command))
+		WRITE_ONCE(uart->caps_tx, uart->caps_tx + 1);
+	else
+		dev_warn_ratelimited(tty->dev, "W202DS keyboard LED write failed\n");
+}
+
+/* Input LED callbacks run with the input event lock held. */
+static int w202_zsk_led_event(struct input_dev *input, unsigned int type,
+			    unsigned int code, int value)
+{
+	struct w202_zsk_uart *uart = input_get_drvdata(input);
+
+	if (type == EV_LED && code == LED_CAPSL) {
+		WRITE_ONCE(uart->caps_on, !!value);
+		if (READ_ONCE(w202_zsk_attached))
+			queue_delayed_work(system_wq, &uart->caps_work, 0);
+	}
+	return 0;
+}
 
 /* Standard HID usages plus the vendor's function-row usages. */
 static const unsigned short w202_zsk_keycodes[256] = {
@@ -102,6 +138,11 @@ static void w202_zsk_reset_transport(bool attached)
 		spin_lock_irqsave(&w202_zsk_uart->lock, flags);
 		w202_zsk_release_input(w202_zsk_uart);
 		spin_unlock_irqrestore(&w202_zsk_uart->lock, flags);
+		if (attached)
+			mod_delayed_work(system_wq, &w202_zsk_uart->caps_work,
+					 msecs_to_jiffies(100));
+		else
+			cancel_delayed_work_sync(&w202_zsk_uart->caps_work);
 	}
 	mutex_unlock(&w202_zsk_uart_mutex);
 }
@@ -240,6 +281,8 @@ static int w202_zsk_ldisc_open(struct tty_struct *tty)
 	if (!key || !pad) { ret = -ENOMEM; goto free_devices; }
 	uart->keyboard = key;
 	uart->touchpad = pad;
+	uart->tty = tty;
+	INIT_DELAYED_WORK(&uart->caps_work, w202_zsk_send_caps);
 	spin_lock_init(&uart->lock);
 	key->name = "W202DS ZTE Keyboard";
 	key->phys = "w202-zsk/keyboard";
@@ -248,6 +291,9 @@ static int w202_zsk_ldisc_open(struct tty_struct *tty)
 	key->id.product = 0x1987;
 	key->id.version = 1;
 	key->dev.parent = tty->dev;
+	key->event = w202_zsk_led_event;
+	input_set_drvdata(key, uart);
+	input_set_capability(key, EV_LED, LED_CAPSL);
 	__set_bit(EV_REP, key->evbit);
 	for (i = 0; i < ARRAY_SIZE(w202_zsk_keycodes); i++)
 		if (w202_zsk_keycodes[i])
@@ -281,12 +327,15 @@ static int w202_zsk_ldisc_open(struct tty_struct *tty)
 	ret = input_register_device(pad);
 	if (ret) {
 		input_unregister_device(key);
+		cancel_delayed_work_sync(&uart->caps_work);
 		key = NULL;
 		goto free_devices;
 	}
 	tty->receive_room = 65536;
 	tty->disc_data = uart;
 	w202_zsk_uart = uart;
+	if (READ_ONCE(w202_zsk_attached))
+		queue_delayed_work(system_wq, &uart->caps_work, 0);
 	mutex_unlock(&w202_zsk_uart_mutex);
 	return 0;
 free_devices:
@@ -308,6 +357,7 @@ static void w202_zsk_ldisc_close(struct tty_struct *tty)
 	tty->disc_data = NULL;
 	input_unregister_device(uart->touchpad);
 	input_unregister_device(uart->keyboard);
+	cancel_delayed_work_sync(&uart->caps_work);
 	kfree(uart);
 	mutex_unlock(&w202_zsk_uart_mutex);
 }
@@ -325,11 +375,12 @@ static ssize_t w202_zsk_uart_state(char *buf, int offset)
 	} else {
 		spin_lock_irqsave(&uart->lock, flags);
 		len = sysfs_emit_at(buf, offset,
-			"uart_open=1 bytes=%llu key_reports=%llu pad_reports=%llu invalid=%llu tty_errors=%llu frames=%lu checksum_errors=%lu bad_pad_reports=%lu discarded=%lu\n",
+			"uart_open=1 bytes=%llu key_reports=%llu pad_reports=%llu invalid=%llu tty_errors=%llu frames=%lu checksum_errors=%lu bad_pad_reports=%lu discarded=%lu caps_on=%u caps_tx=%u\n",
 			uart->bytes, uart->key_reports, uart->pad_reports,
 			uart->invalid_reports, uart->tty_errors, uart->parser.frames,
 			uart->parser.bad_checksums, uart->parser.bad_pad_reports,
-			uart->parser.discarded);
+			uart->parser.discarded, READ_ONCE(uart->caps_on),
+			READ_ONCE(uart->caps_tx));
 		spin_unlock_irqrestore(&uart->lock, flags);
 	}
 	mutex_unlock(&w202_zsk_uart_mutex);

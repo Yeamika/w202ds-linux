@@ -54,8 +54,11 @@ static void w202_zsk_detect_work(struct work_struct *work)
 	}
 	attached = !raw;
 	if (attached != zsk->attached || attached != zsk->powered) {
+		if (attached)
+			gpiod_set_raw_value_cansleep(zsk->enable, 1);
 		w202_zsk_reset_transport(attached);
-		gpiod_set_raw_value_cansleep(zsk->enable, attached);
+		if (!attached)
+			gpiod_set_raw_value_cansleep(zsk->enable, 0);
 		zsk->attached = attached;
 		zsk->powered = attached;
 		zsk->changes++;
