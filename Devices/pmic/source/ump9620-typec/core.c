@@ -392,6 +392,7 @@ static int probe(struct platform_device *pdev)
 		return -ENOMEM;
 	pd->dev = dev;
 	pd->allow_pps = pps;
+	pd->auto_reset_seconds = 60;
 	pd->reset_on_probe = reset_pd;
 	pd->max_mv = pps ? pps_max_mv : target_mv;
 	pd->max_ma = 3000;
