@@ -90,7 +90,6 @@
 	/delete-property/ sound-channel;
 	power-domains = <&w202_amp_bank>;
 	awinic,audio-channel = <0>;
-	awinic,sync-flag;
 };
 &{/soc/ap-ahb/i2c@22c0000/aw883xx_smartpa@35} {
 	compatible = "awinic,aw88166";
@@ -99,7 +98,6 @@
 	/delete-property/ sound-channel;
 	power-domains = <&w202_amp_bank>;
 	awinic,audio-channel = <1>;
-	awinic,sync-flag;
 };
 &{/soc/ap-ahb/i2c@22c0000/aw883xx_smartpa@36} {
 	compatible = "awinic,aw88166";
@@ -108,7 +106,6 @@
 	/delete-property/ sound-channel;
 	power-domains = <&w202_amp_bank>;
 	awinic,audio-channel = <2>;
-	awinic,sync-flag;
 };
 &{/soc/ap-ahb/i2c@22c0000/aw883xx_smartpa@37} {
 	compatible = "awinic,aw88166";
@@ -117,7 +114,6 @@
 	/delete-property/ sound-channel;
 	power-domains = <&w202_amp_bank>;
 	awinic,audio-channel = <3>;
-	awinic,sync-flag;
 };
 
 // The legacy DP node also claimed GPIO61. This speaker configuration owns it.
