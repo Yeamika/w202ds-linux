@@ -120,6 +120,70 @@ static int tcpc_init(struct tcpc_dev *tcpc)
 	return 0;
 }
 
+void w202_pd_schedule_auto_reset(struct w202_typec *pd)
+{
+	lockdep_assert_held(&pd->lock);
+	pd->auto_reset_pending = READ_ONCE(pd->ready) && pd->auto_reset_seconds &&
+		w202_pd_fault_retryable(pd);
+	if (!pd->auto_reset_pending) {
+		cancel_delayed_work(&pd->auto_reset_work);
+		return;
+	}
+	pd->auto_reset_at = jiffies + pd->auto_reset_seconds * HZ;
+	mod_delayed_work(system_freezable_wq, &pd->auto_reset_work,
+			 pd->auto_reset_seconds * HZ);
+}
+
+static int restart_sink(struct w202_typec *pd, bool automatic)
+{
+	int ret = -EAGAIN;
+
+	mutex_lock(&pd->lock);
+	if (!READ_ONCE(pd->ready)) {
+		ret = -ENODEV;
+		goto unlock;
+	}
+	if (automatic) {
+		if (!pd->auto_reset_pending || time_before(jiffies, pd->auto_reset_at))
+			goto unlock;
+		pd->auto_reset_pending = false;
+		if (!w202_pd_fault_retryable(pd))
+			goto unlock;
+	}
+	if (pd->reset_in_progress) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = w202_pd_reset_sink(pd);
+	if (ret)
+		goto unlock;
+	pd->auto_reset_pending = false;
+	cancel_delayed_work(&pd->auto_reset_work);
+	pd->reset_in_progress = true;
+	mutex_unlock(&pd->lock);
+
+	/* TCPM calls back into this driver while it resets the port. */
+	tcpm_tcpc_reset(pd->port);
+	notify_supplies();
+	dev_info(pd->dev, "%s PD session reset\n", automatic ? "Automatic" : "Manual");
+	mutex_lock(&pd->lock);
+	pd->reset_in_progress = false;
+unlock:
+	mutex_unlock(&pd->lock);
+	return ret;
+}
+
+static void auto_reset_work(struct work_struct *work)
+{
+	struct w202_typec *pd = container_of(to_delayed_work(work),
+					   struct w202_typec, auto_reset_work);
+	int ret = restart_sink(pd, true);
+
+	if (ret && ret != -EAGAIN && ret != -ENODEV && ret != -ENOTCONN &&
+	    ret != -EBUSY && ret != -EOPNOTSUPP)
+		dev_warn(pd->dev, "Automatic PD session reset failed (%d)\n", ret);
+}
+
 static irqreturn_t typec_irq(int irq, void *data)
 {
 	struct w202_typec *pd = data;
@@ -147,6 +211,10 @@ static irqreturn_t typec_irq(int irq, void *data)
 			w202_pd_latch_fault(pd, "cc-clock-io-error");
 		else
 			rearmed = w202_pd_cc_event(pd, events, status);
+		if (rearmed > 0) {
+			pd->auto_reset_pending = false;
+			cancel_delayed_work(&pd->auto_reset_work);
+		}
 	}
 	mutex_unlock(&pd->lock);
 	if (ret) {
@@ -182,7 +250,7 @@ static ssize_t controller_state_show(struct device *dev,
 	if (!ret) ret = regmap_read(pd->regmap, pd->base + SC27XX_PD_PHY_CFG1, &phy1);
 	if (!ret) ret = regmap_read(pd->regmap, pd->base + SC27XX_PD_PHY_CFG2, &phy2);
 	if (!ret)
-		ret = sysfs_emit(buf, "active=%d typec=%04x debug=%04x cfg0=%04x cfg1=%04x phy=%04x/%04x/%04x irq=%llu rx=%llu tx=%llu errors=%llu complete=%llu flags=%04x fault=%s pps=%d ceiling=%umV/%umA blocked=%llu resets=%llu attempts=%u faults=%llu rearms=%llu last_fault=%s cc_irq=%llu cc_event=%04x cc_status=%04x cc_debug=%04x reset_window=%u block_resets=%llu\n",
+		ret = sysfs_emit(buf, "active=%d typec=%04x debug=%04x cfg0=%04x cfg1=%04x phy=%04x/%04x/%04x irq=%llu rx=%llu tx=%llu errors=%llu complete=%llu flags=%04x fault=%s pps=%d ceiling=%umV/%umA blocked=%llu resets=%llu attempts=%u faults=%llu rearms=%llu last_fault=%s cc_irq=%llu cc_event=%04x cc_status=%04x cc_debug=%04x reset_window=%u block_resets=%llu reset_available=%d auto_reset_pending=%d\n",
 			pd->active, status, debug, cfg0, cfg1, phy0, phy1, phy2,
 			pd->irq_count, pd->rx_count, pd->tx_count, pd->error_count,
 			pd->tx_complete_count, pd->last_irq_flags,
@@ -191,11 +259,61 @@ static ssize_t controller_state_show(struct device *dev,
 			pd->reset_attempts, pd->fault_count, pd->rearm_count,
 			pd->last_fault_reason ?: "none", pd->cc_irq_count,
 			pd->last_cc_events, pd->last_cc_status, pd->last_cc_debug,
-			pd->reset_window_attempts, pd->block_reset_count);
+			pd->reset_window_attempts, pd->block_reset_count,
+			READ_ONCE(pd->ready) && !pd->reset_in_progress &&
+				!w202_pd_sink_reset_allowed(pd, status, debug),
+			pd->auto_reset_pending);
 	mutex_unlock(&pd->lock);
 	return ret;
 }
 static DEVICE_ATTR_RO(controller_state);
+
+static ssize_t pd_reset_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct w202_typec *pd = dev_get_drvdata(dev);
+	int ret;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	ret = restart_sink(pd, false);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(pd_reset);
+
+static ssize_t pd_auto_reset_seconds_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct w202_typec *pd = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(pd->auto_reset_seconds));
+}
+
+static ssize_t pd_auto_reset_seconds_store(struct device *dev,
+					  struct device_attribute *attr,
+					  const char *buf, size_t count)
+{
+	struct w202_typec *pd = dev_get_drvdata(dev);
+	unsigned int seconds;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &seconds);
+	if (ret)
+		return ret;
+	if (seconds != 0 && seconds != 10 && seconds != 30 && seconds != 60)
+		return -EINVAL;
+
+	mutex_lock(&pd->lock);
+	if (!READ_ONCE(pd->ready)) {
+		ret = -ENODEV;
+	} else if (pd->auto_reset_seconds != seconds) {
+		WRITE_ONCE(pd->auto_reset_seconds, seconds);
+		w202_pd_schedule_auto_reset(pd);
+	}
+	mutex_unlock(&pd->lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_RW(pd_auto_reset_seconds);
 
 static ssize_t register_snapshot_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
@@ -225,7 +343,8 @@ static ssize_t register_snapshot_show(struct device *dev,
 static DEVICE_ATTR_RO(register_snapshot);
 
 static struct attribute *controller_attrs[] = {
-	&dev_attr_controller_state.attr, &dev_attr_register_snapshot.attr, NULL,
+	&dev_attr_controller_state.attr, &dev_attr_register_snapshot.attr,
+	&dev_attr_pd_reset.attr, &dev_attr_pd_auto_reset_seconds.attr, NULL,
 };
 ATTRIBUTE_GROUPS(controller);
 
@@ -236,6 +355,7 @@ static void stop_controller(struct w202_typec *pd)
 	WRITE_ONCE(pd->ready, false);
 	disable_irq(pd->pd_irq);
 	disable_irq(pd->typec_irq);
+	cancel_delayed_work_sync(&pd->auto_reset_work);
 	cancel_delayed_work_sync(&pd->vbus_work);
 	w202_typec_supply_unregister(pd);
 	tcpm_unregister_port(pd->port);
@@ -285,6 +405,7 @@ static int probe(struct platform_device *pdev)
 			return PTR_ERR(pd->aon_apb);
 	}
 	mutex_init(&pd->lock);
+	INIT_DELAYED_WORK(&pd->auto_reset_work, auto_reset_work);
 	w202_typec_vbus_init(pd);
 	if (of_property_present(dev->of_node, "usb-phy")) {
 		pd->usb_phy = devm_usb_get_phy_by_phandle(dev, "usb-phy", 0);

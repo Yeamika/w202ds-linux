@@ -37,6 +37,7 @@ struct w202_typec {
 	struct regulator *vbus;
 	struct notifier_block vbus_nb;
 	struct delayed_work vbus_work;
+	struct delayed_work auto_reset_work;
 	int vbus_seen;
 	bool vbus_on, attached, cc_forced;
 	enum typec_role power_role;
@@ -51,6 +52,9 @@ struct w202_typec {
 	unsigned int saved_count;
 	int pd_irq, typec_irq;
 	bool active, ready, tx_pending, tx_hard_reset, faulted;
+	bool reset_in_progress, auto_reset_pending;
+	unsigned int auto_reset_seconds;
+	unsigned long auto_reset_at;
 	const char *fault_reason;
 	const char *last_fault_reason;
 	unsigned int reset_attempts;
@@ -101,6 +105,10 @@ int w202_pd_flush(struct w202_typec *pd, bool reset_ids);
 void w202_pd_latch_fault(struct w202_typec *pd, const char *reason);
 int w202_pd_begin_reset(struct w202_typec *pd);
 void w202_pd_contract_established(struct w202_typec *pd);
+bool w202_pd_fault_retryable(struct w202_typec *pd);
+int w202_pd_sink_reset_allowed(struct w202_typec *pd, u32 status, u32 debug);
+int w202_pd_reset_sink(struct w202_typec *pd);
+void w202_pd_schedule_auto_reset(struct w202_typec *pd);
 int w202_pd_detached(struct w202_typec *pd);
 int w202_pd_cc_event(struct w202_typec *pd, u32 events, u32 status);
 int w202_pd_set_rx(struct tcpc_dev *tcpc, bool on);

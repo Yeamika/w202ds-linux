@@ -12,6 +12,11 @@ typedef uint32_t u32;
 #define HZ 100UL
 #define BIT(n) (1U << (n))
 #define SC27XX_STATE_MASK 31
+#define SC27XX_TYPEC_STATUS 4
+#define SC27XX_TYPEC_DBG1 0x24
+#define SC27XX_TYPEC_VBUS_OK BIT(8)
+#define TYPEC_SINK 0
+#define TYPEC_SOURCE 1
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #define lockdep_assert_held(lock) assert(*(lock))
 #define SC27XX_TYPEC_PD_CFG 8
@@ -25,12 +30,21 @@ struct w202_typec {
     unsigned int base, typec_base, nr_source_caps, reset_attempts, reset_window_attempts;
     unsigned long contract_since, reset_window_start;
     bool faulted, contract_valid, tx_pending, reset_window_valid;
-    const char *fault_reason;
+    bool vbus_on, cc_forced, attached;
+    int power_role;
+    const char *fault_reason, *last_fault_reason;
     uint64_t reset_count, rearm_count;
 };
 static unsigned long jiffies;
 static int calls, fail_at, stop_error;
+static u32 cc_status, vbus_status;
 static int io(void) { return ++calls == fail_at ? -EIO : 0; }
+static int regmap_read(int map, unsigned int reg, u32 *value)
+{
+    (void)map;
+    *value = reg == SC27XX_TYPEC_STATUS ? cc_status : vbus_status;
+    return io();
+}
 static int regmap_update_bits(int map, unsigned int reg, int mask, int val)
 { (void)map; (void)reg; (void)mask; (void)val; return io(); }
 static int regmap_write(int map, unsigned int reg, int value)
@@ -45,6 +59,8 @@ static int w202_typec_stop_source(struct w202_typec *pd)
 static struct w202_typec fresh(void)
 {
     calls = fail_at = stop_error = 0;
+    cc_status = 2;
+    vbus_status = SC27XX_TYPEC_VBUS_OK;
     jiffies = 100;
     return (struct w202_typec){ .lock = 1 };
 }
@@ -126,5 +142,46 @@ int main(void)
     stop_error = 0;
     assert(w202_pd_cc_event(&pd, BIT(1), 3) == 1 && !pd.faulted);
     puts("PASS: detach cannot rearm until source shutdown succeeds");
+
+    pd = fresh();
+    assert(!w202_pd_begin_reset(&pd));
+    assert(!w202_pd_begin_reset(&pd));
+    assert(w202_pd_begin_reset(&pd) == -ESHUTDOWN);
+    pd.last_fault_reason = pd.fault_reason;
+    assert(w202_pd_fault_retryable(&pd));
+    assert(!w202_pd_reset_sink(&pd));
+    assert(!pd.faulted && pd.rearm_count == 1);
+    assert(!strcmp(pd.last_fault_reason, "hard-reset-budget-exhausted"));
+    assert(w202_pd_begin_reset(&pd) == -ESHUTDOWN);
+    puts("PASS: attached sink can recover a protocol fault and retains the Hard Reset window");
+
+    pd = fresh();
+    pd.vbus_on = true;
+    assert(w202_pd_reset_sink(&pd) == -EBUSY && calls == 2);
+    pd.vbus_on = false;
+    pd.cc_forced = true;
+    assert(w202_pd_reset_sink(&pd) == -EBUSY && calls == 4);
+    pd.cc_forced = false;
+    pd.attached = true;
+    pd.power_role = TYPEC_SOURCE;
+    assert(w202_pd_reset_sink(&pd) == -EBUSY && calls == 6);
+    pd.power_role = TYPEC_SINK;
+    cc_status = 8;
+    assert(w202_pd_reset_sink(&pd) == -ENOTCONN && calls == 8);
+    cc_status = 2;
+    vbus_status = 0;
+    assert(w202_pd_reset_sink(&pd) == -ENOTCONN && calls == 10);
+    vbus_status = SC27XX_TYPEC_VBUS_OK;
+    w202_pd_latch_fault(&pd, "irq-error");
+    assert(w202_pd_reset_sink(&pd) == -EOPNOTSUPP && calls == 12);
+    puts("PASS: software recovery guards source, missing input, accessory and I/O fault");
+
+    pd = fresh();
+    w202_pd_latch_fault(&pd, "previous-tx-incomplete");
+    fail_at = 3;
+    assert(w202_pd_reset_sink(&pd) == -EIO && pd.faulted);
+    assert(!w202_pd_fault_retryable(&pd));
+    assert(!strcmp(pd.fault_reason, "sink-reset-io-error"));
+    puts("PASS: a failed software reset retains the I/O fault");
     return 0;
 }

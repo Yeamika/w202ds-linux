@@ -42,6 +42,10 @@ TCPM 控制电源的 `online=2` 表示 PPS 已激活，`online=1` 表示普通�
 
 保留有限 Hard Reset、稳定合同计时和真实 CC 拔线解锁；sink/source 的已脱离状态均可清理旧合同。独立复位速率上限不会因探测器抖动被清空。协议故障同时请求关闭本机 VBUS；regulator 故障通知 TCPM 重新初始化。
 
+`controller_state` 报告当前故障 `fault`、上次故障 `last_fault`、`reset_available` 和 `auto_reset_pending`。在普通 USB-C 受电连接上，root 可向 `pd_reset` 写入 `1`，清理 PD 会话并由 TCPM 重新协商。复位过程中 USB 数据或外部输入可能短暂中断。供电角色切换中、对外供电和控制器 I/O 故障禁止在附着时复位。
+
+`pd_auto_reset_seconds` 支持 `0`、`10`、`30`、`60` 秒。默认关闭。启用后，每次锁存可恢复的协议故障都会安排一次延时复位，执行时重新核对受电状态。拔线或手动复位清理该故障后，取消对应的自动复位。手动和自动复位都保留现有 Hard Reset 速率上限。
+
 宿主测试直接执行生产角色和恢复代码，覆盖 CC 方向、独立供电/数据角色、已带电 VBUS、失败停止、PR_SWAP 清理、I/O 错误及复位预算。请求边界测试另验证 PD/PPS 电压、电流和源能力限制。
 
 已验证普通 OTG 接入可自动输出约 5 V，USB hub 与 RTL8153 网卡完成枚举并绑定驱动。该次 USB 链路为 480 Mbit/s；不等于千兆吞吐验证。PD/PPS 收发、快充重连、带载充电分离、两种方向与连续切换仍需分别验收，不承诺所有 PD 线缆、USB3 或 DP Alt Mode 可用。

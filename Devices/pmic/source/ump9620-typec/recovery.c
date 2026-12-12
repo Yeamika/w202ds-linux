@@ -53,10 +53,38 @@ void w202_pd_contract_established(struct w202_typec *pd)
 	}
 }
 
-/* Called only on a detach IRQ with the detector in DETACHED_SNK/SRC.
- * PD faults disable PD IRQs, not Type-C detection. Keep lifecycle ready so
- * that a real unplug can rearm TCPM without unloading modules.
- */
+static int reset_session(struct w202_typec *pd)
+{
+	int ret;
+
+	lockdep_assert_held(&pd->lock);
+	pd->contract_valid = false;
+	pd->reset_attempts = 0;
+	pd->nr_source_caps = 0;
+	ret = w202_pd_flush(pd, true);
+	if (!ret)
+		ret = regmap_update_bits(pd->regmap,
+			pd->typec_base + SC27XX_TYPEC_PD_CFG,
+			SC27XX_TYPEC_PD_CONSTRACT, 0);
+	if (ret)
+		return ret;
+	pd->tx_pending = false;
+	if (!pd->faulted)
+		return 0;
+	ret = regmap_write(pd->regmap, pd->base + SC27XX_INT_CLR,
+			   SC27XX_INT_CLR_MASK);
+	if (!ret)
+		ret = regmap_write(pd->regmap, pd->base + SC27XX_INT_EN,
+			SC27XX_INT_EN_MASK);
+	if (ret)
+		return ret;
+	pd->faulted = false;
+	pd->fault_reason = NULL;
+	pd->rearm_count++;
+	return 1;
+}
+
+/* The Type-C detector remains active even when PD IRQs are disabled. */
 int w202_pd_detached(struct w202_typec *pd)
 {
 	int ret;
@@ -68,36 +96,54 @@ int w202_pd_detached(struct w202_typec *pd)
 		w202_pd_latch_fault(pd, "detach-vbus-off-error");
 		return ret;
 	}
-	pd->contract_valid = false;
-	pd->reset_attempts = 0;
-	pd->nr_source_caps = 0;
-	/* Stock sc27xx_pd_check_vbus_cc_status resets FIFOs and both IDs
-	 * on cable changes, even when there was no prior protocol fault.
-	 */
-	ret = w202_pd_flush(pd, true);
-	if (!ret)
-		ret = regmap_update_bits(pd->regmap,
-			pd->typec_base + SC27XX_TYPEC_PD_CFG,
-			SC27XX_TYPEC_PD_CONSTRACT, 0);
-	if (ret) {
+	ret = reset_session(pd);
+	if (ret < 0)
 		w202_pd_latch_fault(pd, "detach-io-error");
-		return ret;
-	}
-	pd->tx_pending = false;
-	if (!pd->faulted)
-		return 0;
+	return ret;
+}
+
+bool w202_pd_fault_retryable(struct w202_typec *pd)
+{
+	return pd->faulted && pd->fault_reason &&
+		(!strcmp(pd->fault_reason, "hard-reset-budget-exhausted") ||
+		 !strcmp(pd->fault_reason, "previous-tx-incomplete"));
+}
+
+int w202_pd_sink_reset_allowed(struct w202_typec *pd, u32 status, u32 debug)
+{
+	if (pd->vbus_on || pd->cc_forced ||
+	    (pd->attached && pd->power_role != TYPEC_SINK))
+		return -EBUSY;
+	if ((status & SC27XX_STATE_MASK) != 2 || !(debug & SC27XX_TYPEC_VBUS_OK))
+		return -ENOTCONN;
+	if (pd->faulted && !w202_pd_fault_retryable(pd))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+int w202_pd_reset_sink(struct w202_typec *pd)
+{
+	u32 status, debug;
+	int ret;
+
+	lockdep_assert_held(&pd->lock);
+	ret = regmap_read(pd->regmap, pd->typec_base + SC27XX_TYPEC_STATUS, &status);
 	if (!ret)
-		ret = regmap_write(pd->regmap, pd->base + SC27XX_INT_CLR,
-			SC27XX_INT_CLR_MASK);
+		ret = regmap_read(pd->regmap, pd->typec_base + SC27XX_TYPEC_DBG1, &debug);
 	if (!ret)
-		ret = regmap_write(pd->regmap, pd->base + SC27XX_INT_EN,
-			SC27XX_INT_EN_MASK);
+		ret = w202_pd_sink_reset_allowed(pd, status, debug);
 	if (ret)
 		return ret;
-	pd->faulted = false;
-	pd->fault_reason = NULL;
-	pd->rearm_count++;
-	return 1;
+
+	/* Restart TCPM's session while retaining the global Hard Reset limit. */
+	ret = reset_session(pd);
+	if (ret < 0) {
+		w202_pd_latch_fault(pd, "sink-reset-io-error");
+		pd->fault_reason = "sink-reset-io-error";
+		pd->last_fault_reason = pd->fault_reason;
+		return ret;
+	}
+	return 0;
 }
 
 int w202_pd_cc_event(struct w202_typec *pd, u32 events, u32 status)

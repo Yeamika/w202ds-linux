@@ -6,7 +6,7 @@
 #include "request-limits.h"
 
 /* Exhausted recovery or I/O failure stops PD, preserving Rd and CC IRQs.
- * Caller holds pd->lock; only an actual CC detach can rearm this latch.
+ * Caller holds pd->lock.
  */
 void w202_pd_latch_fault(struct w202_typec *pd, const char *reason)
 {
@@ -28,9 +28,15 @@ void w202_pd_latch_fault(struct w202_typec *pd, const char *reason)
 	ret = regmap_update_bits(pd->regmap, pd->base + SC27XX_PD_CFG0,
 				SC27XX_PD_CTL_EN, 0);
 	mask_ret = regmap_write(pd->regmap, pd->base + SC27XX_INT_EN, 0);
-	dev_warn(pd->dev, "PD stopped: %s; irq=%llu rx=%llu tx=%llu complete=%llu flags=%04x disable=%d/%d vbus_off=%d; waiting for CC detach\n",
+	dev_warn(pd->dev, "PD stopped: %s; irq=%llu rx=%llu tx=%llu complete=%llu flags=%04x disable=%d/%d vbus_off=%d\n",
 		 reason, pd->irq_count, pd->rx_count, pd->tx_count,
 		 pd->tx_complete_count, pd->last_irq_flags, ret, mask_ret, vbus_ret);
+	if (ret || mask_ret || vbus_ret) {
+		pd->fault_reason = "pd-stop-io-error";
+		pd->last_fault_reason = pd->fault_reason;
+	} else {
+		w202_pd_schedule_auto_reset(pd);
+	}
 }
 
 int w202_pd_flush(struct w202_typec *pd, bool reset_ids)

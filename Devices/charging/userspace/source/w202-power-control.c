@@ -23,6 +23,63 @@ static int init(struct power *p){memset(p,0,sizeof(*p));p->root=strdup(sysroot()
 static void finish(struct power *p){free(p->root);free(p->supplies);free(p->port);free(p->fast);free(p->normal);}
 static void field_string(FILE *f,const char *key,const char *value){json_string(f,key);fputc(':',f);json_string(f,value);fputc(',',f);}
 static void field_num(FILE *f,const char *key,const char *base,const char *attrname){int64_t v;json_string(f,key);fputc(':',f);if(num(base,attrname,&v))fprintf(f,"%lld",(long long)v);else fputs("null",f);fputc(',',f);}
+static char *controller_field(const char *state, const char *key)
+{
+    size_t length = strlen(key);
+    for (const char *part = state; part && (part = strstr(part, key)); part += length) {
+        if ((part == state || part[-1] == ' ') && part[length] == '=') {
+            const char *value = part + length + 1;
+            return strndup(value, strcspn(value, " "));
+        }
+    }
+    return NULL;
+}
+
+static void pd_status(FILE *f, struct power *p)
+{
+    char *state = attr(p->port, "device/controller_state");
+    char *fault = controller_field(state, "fault");
+    char *last_fault = controller_field(state, "last_fault");
+    char *available = controller_field(state, "reset_available");
+    char *pending = controller_field(state, "auto_reset_pending");
+
+    field_string(f, "pd_fault", fault);
+    field_string(f, "pd_last_fault", last_fault);
+    field_num(f, "pd_auto_reset_seconds", p->port, "device/pd_auto_reset_seconds");
+    fprintf(f, "\"pd_reset_available\":%s,\"pd_auto_reset_pending\":%s,",
+            available && !strcmp(available, "1") ? "true" : "false",
+            pending && !strcmp(pending, "1") ? "true" : "false");
+    free(pending);
+    free(available);
+    free(last_fault);
+    free(fault);
+    free(state);
+}
+
+static const char *pd_change(struct power *p, const char *action)
+{
+    bool reset = !strcmp(action, "pd-reset");
+    const char *attribute = reset ? "device/pd_reset" : "device/pd_auto_reset_seconds";
+    const char *value = reset ? "1" : action + strlen("pd-auto-reset-");
+
+    if (!put(p->port, attribute, value))
+        return NULL;
+    switch (errno) {
+    case ENOTCONN:
+        return "PD reset requires a powered USB-C sink connection";
+    case EOPNOTSUPP:
+        return "Disconnect USB-C to clear this PD fault";
+    case EAGAIN:
+    case EBUSY:
+        return "USB-C port is busy";
+    case ENOENT:
+    case ENODEV:
+        return "PD reset is unavailable on this controller";
+    default:
+        return reset ? "PD reset failed" : "Could not set automatic PD reset";
+    }
+}
+
 static const char *mode(struct power *p,const char *selected_profile,int64_t gate){if(p->normal&&!strcmp(selected_profile,p->normal)&&gate==0)return "pd5v";if(p->fast&&!strcmp(selected_profile,p->fast)&&(gate==0||gate==1))return gate?"pps":fixed(p,p->fast)==3?"pd9v":"pd-fixed";return NULL;}
 static char *status(struct power *p){char *out=NULL;size_t n=0;FILE *f=open_memstream(&out,&n);char *battery=path_join(p->supplies,"w202-battery"),*usb=path_join(p->supplies,"w202-usb-c"),*charger=path_join(p->supplies,"w202-bq-main");int64_t gate=-1,online=0,pd=-1,voltage=-1,vbus=-1;num(charger,"device/fast_charge",&gate);num(usb,"online",&online);num(usb,"voltage_now",&vbus);
     char *profile=p->fast&&p->normal?choice(p->port,"select_usb_power_delivery"):strdup("");const char *m=mode(p,profile,gate);int fast=m?strcmp(m,"pd5v")!=0:-1;
@@ -40,6 +97,7 @@ static char *status(struct power *p){char *out=NULL;size_t n=0;FILE *f=open_mems
     field_num(f,"contract_current_ua",source,"current_now");field_num(f,"contract_voltage_uv",source,"voltage_now");field_num(f,"input_limit_ua",charger,"input_current_limit");field_string(f,"protocol",proto);
     fprintf(f,"\"separation\":%s,",separation<0?"null":separation?"true":"false");field_num(f,"charge_enabled",charger,"device/charge_enabled");fprintf(f,"\"fast_charge\":%s,",fast<0?"null":fast?"true":"false");field_string(f,"charging_mode",m);field_string(f,"active_mode",active);fprintf(f,"\"pps_allowed\":%s,",gate==0?"false":gate==1?"true":"null");
     fprintf(f,"\"charging_modes\":%s,",p->fast&&p->normal&&(fixed(p,p->fast)&2)?"[\"pd5v\",\"pd9v\",\"pps\"]":"[]");field_string(f,"pd_profile",*profile?profile:NULL);field_string(f,"port_type",type);field_string(f,"data_role",data);field_string(f,"power_role",role);
+    pd_status(f, p);
     fprintf(f,"\"available\":{\"charging\":%s,\"fast_charge\":%s,\"usb_role\":%s}}",separation>=0?"true":"false",p->fast&&p->normal&&(gate==0||gate==1)?"true":"false",port_type&&strstr(port_type,"dual")&&strstr(port_type,"source")?"true":"false");fclose(f);
     globfree(&sources);free(battery);free(usb);free(charger);free(profile);free(protocol);free(behaviour);free(port_type);free(role);free(data);free(type);free(partner);free(requested);return out;
 }
@@ -47,11 +105,31 @@ static int select_profile(struct power *p,bool fast,bool pps){if(!p->fast||!p->n
     for(int i=0;i<5;i++){r=put(p->port,"select_usb_power_delivery",value);if(!r||errno!=EAGAIN)break;usleep(250000);}free(value);if(r)goto done;char *got=choice(p->port,"select_usb_power_delivery");r=strcmp(got,wanted)?-1:0;free(got);if(!r&&pps)r=put(charger,"device/fast_charge","1\n");
  done:free(charger);return r;
 }
-static bool allowed(const char *s){const char *a[]={"status","charge-auto","charge-inhibit","fast-on","fast-off","mode-auto","mode-pd5v","mode-pd9v","mode-pps","usb-auto","usb-host","usb-device"};for(size_t i=0;i<sizeof(a)/sizeof(*a);i++)if(!strcmp(a[i],s))return true;return false;}
+static bool allowed(const char *s)
+{
+    const char *actions[] = {
+        "status", "charge-auto", "charge-inhibit", "fast-on", "fast-off",
+        "mode-auto", "mode-pd5v", "mode-pd9v", "mode-pps",
+        "usb-auto", "usb-host", "usb-device", "pd-reset",
+        "pd-auto-reset-0", "pd-auto-reset-10", "pd-auto-reset-30", "pd-auto-reset-60",
+    };
+    for (size_t i = 0; i < sizeof(actions)/sizeof(*actions); i++)
+        if (!strcmp(actions[i], s))
+            return true;
+    return false;
+}
 int main(int argc,char **argv){if(argc!=2||!allowed(argv[1]))return json_error("Unknown power action");struct power p;if(init(&p))return json_error("Ambiguous Type-C port selection");int lock=-1,r=0;
     if(strcmp(argv[1],"status")){
         if(!native_root())return json_error("Administrator authorization required");char *lockpath=path_join(runtime_root(),"w202-power-control.lock");lock=open(lockpath,O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);free(lockpath);if(lock<0||flock(lock,LOCK_EX|LOCK_NB))return json_error("Power control busy");const char *s=argv[1];
-        if(!strncmp(s,"charge-",7)){char *a[]={"/usr/libexec/w202-charging",!strcmp(s,"charge-auto")?"auto":"inhibit-charge",NULL};r=run_command(a,25,NULL);}
+        if (!strncmp(s, "pd-", 3)) {
+            const char *error = pd_change(&p, s);
+            if (error) {
+                close(lock);
+                finish(&p);
+                return json_error(error);
+            }
+        }
+        else if(!strncmp(s,"charge-",7)){char *a[]={"/usr/libexec/w202-charging",!strcmp(s,"charge-auto")?"auto":"inhibit-charge",NULL};r=run_command(a,25,NULL);}
         else if(!strncmp(s,"usb-",4)){char *a[]={"/usr/libexec/w202-usb-role",(char*)s+4,NULL};r=run_command(a,25,NULL);}
         else if(!strcmp(s,"fast-on"))r=select_profile(&p,true,true);else if(!strcmp(s,"fast-off"))r=select_profile(&p,false,false);
         else {const char *m=s+5;if(!strcmp(m,"pd9v")&&fixed(&p,p.fast)!=3)r=-1;else r=select_profile(&p,strcmp(m,"pd5v")!=0,!strcmp(m,"pps")||!strcmp(m,"auto"));
